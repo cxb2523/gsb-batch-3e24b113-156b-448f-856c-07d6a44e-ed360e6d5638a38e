@@ -1,0 +1,143 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches: [main]
+    # A push that only touches docs or a workflow that never builds the image
+    # publishes no image and cuts no tag: the version bump below runs in this
+    # job, so skipping the run skips both. README.md reaches Docker Hub through
+    # dockerhub-description.yml instead.
+    paths-ignore:
+      - 'docs/**'
+      - 'zensical.toml'
+      - '**/*.md'
+      - '.github/workflows/docs.yml'
+      - '.github/scripts/site-check.py'
+      - '.github/workflows/stale.yml'
+      - '.github/workflows/dockerhub-description.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag for the image (e.g., 0.0.22)'
+        required: true
+
+env:
+  REGISTRY: docker.io
+  IMAGE_NAME: drumsergio/quality-gate-encoder
+  OLD_IMAGE_NAME: drumsergio/jellyfin-encoder
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install watchdog==6.0.0 pytest pytest-cov
+      - name: Install FFmpeg for the real-file tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Run tests
+        env:
+          REQUIRE_FFMPEG: '1'
+        run: python -m pytest tests/ -v -rs --cov --cov-report=xml
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: coverage.xml
+          fail_ci_if_error: false
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract version from commit or input
+        id: version
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            # Auto-increment based on latest tag
+            LATEST=$(git tag -l "v*" --sort=-v:refname | head -n1 | sed 's/v//')
+            if [ -z "$LATEST" ]; then
+              LATEST="0.0.21"
+            fi
+            # Increment patch version
+            NEW_VERSION=$(echo $LATEST | awk -F. '{$NF = $NF + 1;} 1' | sed 's/ /./g')
+            echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          # Version tags only. No :latest, so every install pins the version it runs.
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Every release also goes to the old name until 2027-03-31; those images log a "this image moved" notice.
+      - name: Check the old-name cutoff
+        id: old_name
+        run: |
+          if [[ "$(date -u +%F)" < "2027-04-01" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push Docker image under the old name
+        if: steps.old_name.outputs.publish == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: IMAGE_MOVED_TO=${{ env.IMAGE_NAME }}
+          tags: |
+            ${{ env.OLD_IMAGE_NAME }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create git tag
+        if: github.event_name == 'push'
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git tag -a "v${{ steps.version.outputs.version }}" -m "Release v${{ steps.version.outputs.version }}"
+          git push origin "v${{ steps.version.outputs.version }}" || echo "Tag already exists, skipping"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
