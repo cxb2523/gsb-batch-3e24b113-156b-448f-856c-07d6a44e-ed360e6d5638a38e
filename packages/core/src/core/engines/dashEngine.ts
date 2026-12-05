@@ -13,6 +13,8 @@ export function createDashEngine(
 
 class DashEngine implements MediaEngine {
   private player: dashjs.MediaPlayerClass;
+  /** destroy 后 dash.js 内部仍可能有悬挂事件回调；该标记让所有回调/操作短路，不再触碰 UI */
+  private destroyed = false;
 
   constructor(
     private video: HTMLVideoElement,
@@ -27,10 +29,12 @@ class DashEngine implements MediaEngine {
 
     const evts = dashjs.MediaPlayer.events;
     this.player.on(evts.STREAM_INITIALIZED, () => {
+      if (this.destroyed) return;
       log('dash事件', '流初始化完成');
       this.notifyTracks();
     });
     this.player.on(evts.ERROR, (e) => {
+      if (this.destroyed) return;
       // dash.js 的错误分很多子形态；已知致命类分类上抛，其它未知致命错误兜底为 dash-fatal，
       // 避免"播放器卡住但无 error 事件"。仅在 event.error 存在时判定为致命错误。
       const detail = e as unknown as { error?: unknown; event?: unknown };
@@ -46,6 +50,7 @@ class DashEngine implements MediaEngine {
       }
     });
     this.player.on(evts.QUALITY_CHANGE_RENDERED, (e) => {
+      if (this.destroyed) return;
       const data = e as unknown as { mediaType?: string; newQuality?: number };
       if (data.mediaType !== 'video') return;
       const reps = this.player.getRepresentationsByType('video');
@@ -58,6 +63,7 @@ class DashEngine implements MediaEngine {
   }
 
   private notifyTracks(): void {
+    if (this.destroyed) return;
     const reps = this.player.getRepresentationsByType('video');
     if (reps.length > 1 && this.callbacks.onLevels) {
       const labels = buildLevelLabels(reps.map((r) => ({ height: r.height, bitrate: r.bandwidth })));
@@ -78,6 +84,7 @@ class DashEngine implements MediaEngine {
   }
 
   setLevel(index: number): void {
+    if (this.destroyed) return;
     if (index < 0) {
       // 打开 ABR 自动切换
       this.player.updateSettings({
@@ -92,6 +99,7 @@ class DashEngine implements MediaEngine {
   }
 
   setAudioTrack(index: number): void {
+    if (this.destroyed) return;
     const audioTracks = this.player.getTracksFor('audio');
     const target = audioTracks[index];
     if (target) this.player.setCurrentTrack(target);
@@ -110,6 +118,8 @@ class DashEngine implements MediaEngine {
   }
 
   destroy(): void {
+    // 先置位：destroy() 触发的残留事件不能再上抛
+    this.destroyed = true;
     try {
       this.player.destroy();
     } catch {

@@ -1,9 +1,11 @@
 import type { EventEmitter } from './events';
 import { log } from '../logger';
-import type { EngineCallbacks, MediaEngine } from './engines/types';
+import type { AudioTrackInfo, EngineCallbacks, LevelInfo, MediaEngine } from './engines/types';
+import { HlsNotSupportedError, loadDashEngine, loadHlsEngine } from './engineLoader';
 
 // 类型再导出：老代码引用 HlsLevelInfo/HlsAudioTrackInfo 的地方仍能工作
 export type { LevelInfo as HlsLevelInfo, AudioTrackInfo as HlsAudioTrackInfo } from './engines/types';
+export { HlsNotSupportedError } from './engineLoader';
 
 function isHlsSource(src: string): boolean {
   return /\.m3u8($|\?)/i.test(src);
@@ -18,6 +20,19 @@ export interface MediaCallbacks {
   onAudioTracks?: EngineCallbacks['onAudioTracks'];
 }
 
+/** 引擎加载函数签名；测试可注入可控（deferred）实现以复现并发换源竞态 */
+export type EngineLoader = (
+  video: HTMLVideoElement,
+  src: string,
+  callbacks: EngineCallbacks,
+  config?: Record<string, unknown>,
+) => Promise<MediaEngine>;
+
+export interface MediaControllerDeps {
+  loadHls?: EngineLoader;
+  loadDash?: EngineLoader;
+}
+
 /**
  * 媒体编排层：按 src 类型选择引擎（hls.js / dash.js）动态加载，
  * 其余格式直接赋给 video.src。原生 HLS（Safari）在 hls.js 不支持时降级使用。
@@ -26,9 +41,14 @@ export class MediaController {
   private engine: MediaEngine | null = null;
   /** 每次 load 递增，避免异步 import 竞态：后来的 load 应该覆盖先来的 */
   private loadSeq = 0;
+  /** 每次引擎创建/销毁递增；换源后旧引擎即使有悬挂回调也无法通过代际校验 */
+  private engineGen = 0;
   /** 首次 hls.js 探测发现只能走原生 HLS 后缓存，避免 reload 每次重新 import hls.js */
   private nativeHlsOnly = false;
   currentSrc = '';
+
+  private readonly loadHls: EngineLoader;
+  private readonly loadDash: EngineLoader;
 
   constructor(
     private video: HTMLVideoElement,
@@ -36,7 +56,17 @@ export class MediaController {
     private hlsConfig?: Record<string, unknown>,
     private callbacks: MediaCallbacks = {},
     private dashConfig?: Record<string, unknown>,
-  ) {}
+    deps: MediaControllerDeps = {},
+  ) {
+    // 默认走真实动态 import；测试可注入 mock loader
+    this.loadHls = deps.loadHls ?? loadHlsEngine;
+    this.loadDash = deps.loadDash ?? loadDashEngine;
+  }
+
+  /** 当前引擎代际：引擎每次重建都会 +1，供上层判断捕获的引擎是否仍是当前实例 */
+  get currentEngineGeneration(): number {
+    return this.engineGen;
+  }
 
   load(src: string): void {
     const seq = ++this.loadSeq;
@@ -44,18 +74,35 @@ export class MediaController {
     this.currentSrc = src;
     log('播放器', `加载源: ${src}`);
 
+    // 所有引擎回调都绑定本次 load 的 seq：
+    // 被后续 load 覆盖、或引擎已销毁时，回调一律丢弃，绝不写入上层菜单/UI。
     const engineCallbacks: EngineCallbacks = {
-      onLevels: this.callbacks.onLevels,
-      onAudioTracks: this.callbacks.onAudioTracks,
-      onError: (payload) => this.emitter.emit('error', payload),
+      onLevels: (levels: LevelInfo[]) => {
+        if (seq !== this.loadSeq) return;
+        this.callbacks.onLevels?.(levels);
+      },
+      onAudioTracks: (tracks: AudioTrackInfo[]) => {
+        if (seq !== this.loadSeq) return;
+        this.callbacks.onAudioTracks?.(tracks);
+      },
+      onError: (payload) => {
+        // 旧引擎的延迟错误不能打到新源的错误蒙层上
+        if (seq !== this.loadSeq) return;
+        this.emitter.emit('error', payload);
+      },
     };
 
     if (isDashSource(src)) {
       void (async () => {
         try {
-          const { createDashEngine } = await import('./engines/dashEngine');
-          if (seq !== this.loadSeq) return; // 被后续 load 覆盖，丢弃本次
-          this.engine = createDashEngine(this.video, src, engineCallbacks, this.dashConfig);
+          const engine = await this.loadDash(this.video, src, engineCallbacks, this.dashConfig);
+          if (seq !== this.loadSeq) {
+            // 被后续 load 覆盖：丢弃本次引擎，避免泄漏
+            engine.destroy();
+            return;
+          }
+          this.engine = engine;
+          this.engineGen++;
         } catch (err) {
           if (seq !== this.loadSeq) return;
           log('dash事件', `引擎加载失败: ${String(err)}`);
@@ -72,45 +119,30 @@ export class MediaController {
         return;
       }
       void (async () => {
-        // 先检测原生 HLS 支持（Safari），这样即使 hls.js 未安装也能播放
-        if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
-          try {
-            const [{ createHlsEngine }, { default: Hls }] = await Promise.all([
-              import('./engines/hlsEngine'),
-              import('hls.js'),
-            ]);
-            if (seq !== this.loadSeq) return;
-            if (Hls.isSupported()) {
-              this.engine = createHlsEngine(this.video, src, engineCallbacks, this.hlsConfig);
-              return;
-            }
-          } catch {
-            // hls.js 未安装或加载失败——但浏览器原生支持 HLS，降级使用
-            if (seq !== this.loadSeq) return;
-            log('hls事件', 'hls.js 不可用，降级原生 HLS');
-          }
-          // 走原生 HLS
-          if (seq !== this.loadSeq) return;
-          this.nativeHlsOnly = true;
-          this.video.src = src;
-          return;
-        }
-        // 浏览器不支持原生 HLS，必须依赖 hls.js
         try {
-          const [{ createHlsEngine }, { default: Hls }] = await Promise.all([
-            import('./engines/hlsEngine'),
-            import('hls.js'),
-          ]);
-          if (seq !== this.loadSeq) return;
-          if (Hls.isSupported()) {
-            this.engine = createHlsEngine(this.video, src, engineCallbacks, this.hlsConfig);
+          const engine = await this.loadHls(this.video, src, engineCallbacks, this.hlsConfig);
+          if (seq !== this.loadSeq) {
+            engine.destroy();
             return;
           }
-          this.emitter.emit('error', { type: 'hls-unsupported' });
+          this.engine = engine;
+          this.engineGen++;
         } catch (err) {
           if (seq !== this.loadSeq) return;
-          log('hls事件', `引擎加载失败: ${String(err)}`);
-          this.emitter.emit('error', { type: 'hls-unsupported', detail: err });
+          // 浏览器原生支持 HLS（Safari）：无论 hls.js 未安装还是不支持，都降级原生播放
+          if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
+            log('hls事件', 'hls.js 不可用，降级原生 HLS');
+            this.nativeHlsOnly = true;
+            this.video.src = src;
+            return;
+          }
+          // 浏览器不支持原生 HLS，又用不了 hls.js：上抛错误蒙层
+          if (err instanceof HlsNotSupportedError) {
+            this.emitter.emit('error', { type: 'hls-unsupported' });
+          } else {
+            log('hls事件', `引擎加载失败: ${String(err)}`);
+            this.emitter.emit('error', { type: 'hls-unsupported', detail: err });
+          }
         }
       })();
       return;
@@ -147,6 +179,8 @@ export class MediaController {
     if (this.engine) {
       this.engine.destroy();
       this.engine = null;
+      // 代际先行推进：destroy 与新引擎创建之间的任何残留回调都属于旧代
+      this.engineGen++;
     }
   }
 

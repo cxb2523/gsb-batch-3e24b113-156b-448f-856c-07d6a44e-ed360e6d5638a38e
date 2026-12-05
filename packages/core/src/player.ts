@@ -79,6 +79,15 @@ export class SweetPlayer {
   /** 画质/音轨菜单当前是否由当前引擎（hls.js / dash.js）自动接管；业务 setQualities 会关闭 */
   private engineManagedQuality = false;
   private engineManagedAudio = false;
+  /**
+   * 业务方手动提供过 qualities/audioTracks（构造参数或运行时 set）。
+   * 为 true 时引擎解析结果一律不得覆盖业务列表，直到业务方再次显式调用 set 系列。
+   */
+  private businessManagedQuality = false;
+  private businessManagedAudio = false;
+  /** 菜单填充时捕获的引擎代际；用户点选时与当前代际比对，引擎已重建则不作用于旧实例 */
+  private qualityEngineGen = -1;
+  private audioEngineGen = -1;
   private webFullscreen = false;
   private onEscapeKey: ((e: KeyboardEvent) => void) | null = null;
   /** reload/load 后等待 loadedmetadata 恢复进度的 AbortController，连点切换或 destroy 时 abort */
@@ -134,14 +143,15 @@ export class SweetPlayer {
     if (options.autoplay) this.video.autoplay = true;
 
     const autoQuality = options.autoQuality !== false;
+    this.businessManagedQuality = !!options.qualities?.length;
+    this.businessManagedAudio = !!options.audioTracks?.length;
     this.media = new MediaController(
       this.video,
       this.emitter,
       options.hlsConfig,
       {
-        onLevels: autoQuality && !options.qualities?.length ? (levels) => this.applyEngineLevels(levels) : undefined,
-        onAudioTracks:
-          autoQuality && !options.audioTracks?.length ? (tracks) => this.applyEngineAudioTracks(tracks) : undefined,
+        onLevels: autoQuality ? (levels) => this.applyEngineLevels(levels) : undefined,
+        onAudioTracks: autoQuality ? (tracks) => this.applyEngineAudioTracks(tracks) : undefined,
       },
       options.dashConfig,
     );
@@ -353,15 +363,17 @@ export class SweetPlayer {
     return this.currentRatio;
   }
 
-  /** 运行时更新画质列表 */
+  /** 运行时更新画质列表。业务列表优先：设置后引擎解析结果不再覆盖菜单 */
   setQualities(qualities: QualityLevel[], active?: QualityLevel): void {
+    this.businessManagedQuality = true;
     this.engineManagedQuality = false;
     this.controls.qualityMenu.setItems(qualities.map((q) => ({ label: q.label, value: q })));
     if (active) this.controls.qualityMenu.setActive(active);
   }
 
-  /** 运行时更新音轨列表 */
+  /** 运行时更新音轨列表。业务列表优先：设置后引擎解析结果不再覆盖菜单 */
   setAudioTracks(tracks: AudioTrackInfo[], active?: AudioTrackInfo): void {
+    this.businessManagedAudio = true;
     this.engineManagedAudio = false;
     this.controls.audioMenu.setItems(tracks.map((t) => ({ label: t.label, value: t })));
     if (active) this.controls.audioMenu.setActive(active);
@@ -516,7 +528,17 @@ export class SweetPlayer {
   load(src: string): void {
     this.state.hideEnded();
     this.state.hideError();
-    // 换源后旧引擎的画质/音轨菜单不再适用，清空避免残留
+    // 换源后旧引擎的画质/音轨菜单不再适用，立即清空并解除"引擎接管"标记，
+    // 避免新引擎解析完成前用户点选到旧引擎的残留档位。
+    this.resetEngineMenus();
+    this.media.load(src);
+  }
+
+  /**
+   * 清空当前引擎托管的画质/音轨菜单并重置接管标记（load / reload 换源时调用）。
+   * 业务方手动传入的列表（businessManaged*）始终保留，不被引擎生命周期影响。
+   */
+  private resetEngineMenus(): void {
     if (this.engineManagedQuality) {
       this.engineManagedQuality = false;
       this.controls.qualityMenu.setItems([]);
@@ -525,7 +547,9 @@ export class SweetPlayer {
       this.engineManagedAudio = false;
       this.controls.audioMenu.setItems([]);
     }
-    this.media.load(src);
+    // 捕获的引擎代际一并失效，防止重建前的旧点选落到新引擎上
+    this.qualityEngineGen = -1;
+    this.audioEngineGen = -1;
   }
 
   /**
@@ -630,24 +654,40 @@ export class SweetPlayer {
   // ---------- 内部：引擎（hls.js / dash.js）自动画质/音轨 ----------
 
   private applyEngineLevels(levels: EngineLevel[]): void {
+    // 业务方手动提供过画质列表时始终以业务为准，引擎解析结果不得覆盖
+    if (this.businessManagedQuality) return;
     const auto: QualityLevel = { label: this.i18n.t('qualityAuto'), value: -1 };
     const items: QualityLevel[] = [auto, ...levels.map((l) => ({ label: l.label, value: l.index }))];
-    this.setQualities(items, auto);
+    // 直接写菜单而不走 setQualities：后者是业务入口，会置位 businessManaged 标记
+    this.controls.qualityMenu.setItems(items.map((q) => ({ label: q.label, value: q })));
+    this.controls.qualityMenu.setActive(auto);
     this.engineManagedQuality = true;
+    // 记录填充菜单的引擎代际；引擎重建后旧菜单已清空，此处捕获值也随之失效
+    this.qualityEngineGen = this.media.currentEngineGeneration;
   }
 
   private applyEngineAudioTracks(tracks: EngineAudioTrack[]): void {
+    // 业务方手动提供过音轨列表时始终以业务为准，引擎解析结果不得覆盖
+    if (this.businessManagedAudio) return;
     const items: AudioTrackInfo[] = tracks.map((t) => ({ label: t.label, value: t.index }));
-    this.setAudioTracks(items, items[0]);
+    // 直接写菜单而不走 setAudioTracks：后者是业务入口，会置位 businessManaged 标记
+    this.controls.audioMenu.setItems(items.map((t) => ({ label: t.label, value: t })));
+    if (items[0]) this.controls.audioMenu.setActive(items[0]);
     this.engineManagedAudio = true;
+    this.audioEngineGen = this.media.currentEngineGeneration;
   }
 
   private handleQualitySelect(quality: QualityLevel): void {
     log('播放器', `切换画质: ${quality.label}`);
     this.controls.qualityMenu.setActive(quality);
     if (this.engineManagedQuality && typeof quality.value === 'number') {
-      // 引擎自动接入的档位：直接切 level（-1 为自动）
-      this.media.setLevel(quality.value);
+      // 引擎自动接入的档位：仅当填充菜单的引擎仍是当前引擎时才下发，
+      // 引擎已重建（快速换源 / reload）时旧点选不得作用到已销毁实例
+      if (this.qualityEngineGen !== this.media.currentEngineGeneration) {
+        log('播放器', `引擎已重建（代际 ${this.qualityEngineGen} → ${this.media.currentEngineGeneration}），忽略过期画质选择`);
+      } else {
+        this.media.setLevel(quality.value); // -1 为自动
+      }
     } else if (quality.src) {
       // load 是异步挂引擎的，需等 loadedmetadata 后再恢复进度。
       // 用 reloadAndRestore 统一处理 once + currentSrc 校验 + destroy 清理。
@@ -661,7 +701,11 @@ export class SweetPlayer {
     log('播放器', `切换音轨: ${track.label}`);
     this.controls.audioMenu.setActive(track);
     if (this.engineManagedAudio && typeof track.value === 'number') {
-      this.media.setAudioTrack(track.value);
+      if (this.audioEngineGen !== this.media.currentEngineGeneration) {
+        log('播放器', `引擎已重建（代际 ${this.audioEngineGen} → ${this.media.currentEngineGeneration}），忽略过期音轨选择`);
+      } else {
+        this.media.setAudioTrack(track.value);
+      }
     }
     this.options.onAudioTrackChange?.(track);
     this.emitter.emit('audiotrackchange', track);
@@ -913,6 +957,8 @@ export class SweetPlayer {
     this.restoreAbort = ac;
 
     const targetSrc = src ?? this.media.currentSrc;
+    // 错误重试 / 画质切源都会重建引擎：先清空旧引擎托管的菜单，与 load 走同一生命周期
+    this.resetEngineMenus();
     if (src) this.media.load(src);
     else this.media.reload();
 

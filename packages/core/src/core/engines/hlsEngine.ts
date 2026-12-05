@@ -22,6 +22,8 @@ class HlsEngine implements MediaEngine {
   private hls: Hls;
   private networkRetries = 0;
   private mediaRetries = 0;
+  /** destroy 后 hls.js 内部仍可能有悬挂事件回调；该标记让所有回调/操作短路，不再触碰 UI */
+  private destroyed = false;
 
   constructor(
     private video: HTMLVideoElement,
@@ -30,14 +32,17 @@ class HlsEngine implements MediaEngine {
   ) {
     this.hls = new Hls(config);
     this.hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+      if (this.destroyed) return;
       log('hls事件', '媒体成功附加到播放器');
     });
     // 分片成功加载即视为已恢复，重置重试计数
     this.hls.on(Hls.Events.FRAG_LOADED, () => {
+      if (this.destroyed) return;
       this.networkRetries = 0;
       this.mediaRetries = 0;
     });
     this.hls.on(Hls.Events.ERROR, (_event, data) => {
+      if (this.destroyed) return;
       log('hls事件', `${data.fatal ? '致命' : ''}错误: ${data.type} - ${data.details}`);
       if (!data.fatal) return;
       switch (data.type) {
@@ -70,10 +75,12 @@ class HlsEngine implements MediaEngine {
       }
     });
     this.hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (this.destroyed) return;
       log('hls事件', '播放清单解析完毕');
       this.notifyTracks();
     });
     this.hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+      if (this.destroyed) return;
       const level = this.hls.levels[data.level];
       const label = level?.height ? `${level.height}P` : `Level ${data.level}`;
       log('hls事件', `画质档位切换: ${label}`);
@@ -86,6 +93,7 @@ class HlsEngine implements MediaEngine {
   }
 
   private notifyTracks(): void {
+    if (this.destroyed) return;
     if (this.hls.levels.length > 1 && this.callbacks.onLevels) {
       const labels = buildLevelLabels(this.hls.levels.map((l) => ({ height: l.height, bitrate: l.bitrate })));
       const levels: LevelInfo[] = this.hls.levels
@@ -103,10 +111,12 @@ class HlsEngine implements MediaEngine {
   }
 
   setLevel(index: number): void {
+    if (this.destroyed) return;
     this.hls.currentLevel = index;
   }
 
   setAudioTrack(index: number): void {
+    if (this.destroyed) return;
     this.hls.audioTrack = index;
   }
 
@@ -122,6 +132,8 @@ class HlsEngine implements MediaEngine {
   }
 
   destroy(): void {
+    // 先置位：hls.js destroy() 本身可能同步触发错误事件，不能让它再上报
+    this.destroyed = true;
     try {
       this.hls.destroy();
     } catch {
