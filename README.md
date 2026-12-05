@@ -127,6 +127,34 @@ Add directly to your client configuration:
    npm test
    ```
 
+3. **Run the target-size compression acceptance sample:**
+   ```bash
+   npm run test:compress-target
+   ```
+   This builds the project and runs `test-compress-target.mjs`, a self-contained
+   (FFmpeg-generated assets in a temp directory) acceptance sample for the
+   `targetSizeMB` two-pass chain. It verifies, for the four consistent end
+   states, that:
+   - **normal completion** — both passes finish, the staged file is size-checked,
+     and only an in-target render is atomically renamed to `outputPath`;
+     `encoderUsed`/`hardwareAccelerated` match the executed encoder and the
+     compression ratio is computed from the final file size;
+   - **cancellation** — an `AbortSignal` immediately terminates the running
+     FFmpeg child and `compressMedia` rejects with a recognizable
+     `OperationCancelledError` (also exposed as `err.code === "OPERATION_CANCELLED"`),
+     with no `outputPath`, staged file, or passlog left behind;
+   - **second-pass failure** — the FFmpeg error propagates and the same
+     cleanup removes the partial staged render and pass logs;
+   - **over-target size** — the post-pass gate throws
+     `TargetSizeExceededError` (`code: "TARGET_SIZE_EXCEEDED"`) without
+     publishing `outputPath`, and cleanup removes the oversized staged file
+     and pass logs.
+
+   The sample also asserts `dryRun` returns the planned pass-1/pass-2 commands
+   and writes nothing to disk (not even the output directory). If FFmpeg is not
+   on `PATH`, set `FFMPEG_BIN_DIR` to the directory containing
+   `ffmpeg`/`ffprobe`.
+
 ---
 
 ## Acknowledgements & Community

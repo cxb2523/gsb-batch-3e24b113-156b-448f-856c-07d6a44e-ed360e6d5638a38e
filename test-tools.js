@@ -10,7 +10,8 @@ import { convertMedia } from "./dist/tools/convert.js";
 import { trimMedia } from "./dist/tools/trim.js";
 import { extractAudio } from "./dist/tools/audio.js";
 import { extractThumbnail } from "./dist/tools/thumbnail.js";
-import { compressMedia } from "./dist/tools/compress.js";
+import { compressMedia, TargetSizeExceededError } from "./dist/tools/compress.js";
+import { OperationCancelledError } from "./dist/utils/errors.js";
 import { concatMedia } from "./dist/tools/concat.js";
 import { generateWaveform } from "./dist/tools/waveform.js";
 import { addSubtitles } from "./dist/tools/subtitles.js";
@@ -75,6 +76,10 @@ const testFiles = [
   "./test_multiscene.mp4",
   "./test_multiscene_sheet.png",
   "./test_cancelled.mp4",
+  "./test_target_oversize_noise.mp4",
+  "./test_target_oversize_out.mp4",
+  "./test_target_cancel_noise.mp4",
+  "./test_target_cancelled_target.mp4",
 ];
 
 function cleanup() {
@@ -308,6 +313,101 @@ async function runTests() {
     hardwareAcceleration: false,
   });
   assert.ok(targetComp.compressedSizeBytes <= 0.2 * 1024 * 1024);
+  assert.strictEqual(targetComp.encoderUsed, "libx264", "target-size two-pass uses libx264");
+  assert.strictEqual(targetComp.hardwareAccelerated, false, "target-size two-pass reports software encoding");
+  assert.equal(
+    targetComp.compressionRatio,
+    `${((1 - (targetComp.compressedSizeBytes / targetComp.originalSizeBytes)) * 100).toFixed(1)}%`,
+    "compression ratio must be based on the final file size"
+  );
+
+  // 7b. Target-size overshoot: typed failure plus complete transaction cleanup (A3)
+  await execAsync("ffmpeg", [
+    "-f", "lavfi", "-i", "nullsrc=size=640x360:rate=30:duration=3,noise=alls=100:allf=t+u",
+    "-f", "lavfi", "-i", "sine=frequency=1000:duration=3",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "96k", "-y", "./test_target_oversize_noise.mp4",
+  ]);
+  const tmpPasslogsBeforeOversize = new Set(
+    fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("ffmpeg-mcp-"))
+  );
+  await assert.rejects(
+    compressMedia({
+      inputPath: "./test_target_oversize_noise.mp4",
+      outputPath: "./test_target_oversize_out.mp4",
+      targetSizeMB: 0.08,
+      hardwareAcceleration: false,
+    }),
+    (err) =>
+      err instanceof TargetSizeExceededError ||
+      err?.code === "TARGET_SIZE_EXCEEDED" ||
+      /exceeding.*target/i.test(err.message)
+  );
+  assert.ok(!fs.existsSync("./test_target_oversize_out.mp4"), "oversize must not publish outputPath");
+  assert.ok(
+    !fs.readdirSync(".").some((f) => /^\.test_target_oversize_out.*ffmpeg-mcp/.test(f)),
+    "oversize must remove the staged file"
+  );
+  assert.deepEqual(
+    fs.readdirSync(os.tmpdir()).filter(
+      (f) => f.startsWith("ffmpeg-mcp-") && !tmpPasslogsBeforeOversize.has(f)
+    ),
+    [],
+    "oversize must remove passlog files"
+  );
+  console.log("✓ Target-size overshoot rejects with TargetSizeExceededError and cleans output/staged/passlog");
+
+  // 7c. Target-size cancellation: recognizable cancel error, child killed, no residue (A2)
+  await execAsync("ffmpeg", [
+    "-f", "lavfi", "-i", "nullsrc=size=1280x720:rate=30:duration=15,noise=alls=100:allf=t+u",
+    "-f", "lavfi", "-i", "sine=frequency=1000:duration=15",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "96k", "-y", "./test_target_cancel_noise.mp4",
+  ]);
+  const targetCancelController = new AbortController();
+  const targetCancelFallback = setTimeout(() => targetCancelController.abort(), 20000);
+  const tmpPasslogsBeforeCancel = new Set(
+    fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("ffmpeg-mcp-"))
+  );
+  try {
+    await compressMedia(
+      {
+        inputPath: "./test_target_cancel_noise.mp4",
+        outputPath: "./test_target_cancelled_target.mp4",
+        targetSizeMB: 2,
+        hardwareAcceleration: false,
+      },
+      {
+        signal: targetCancelController.signal,
+        onProgress: () => targetCancelController.abort(),
+      }
+    );
+    throw new Error("Target cancellation test failed: compression did not abort");
+  } catch (err) {
+    assert.ok(
+      err instanceof OperationCancelledError ||
+        err?.code === "OPERATION_CANCELLED" ||
+        /cancelled|aborted/i.test(err.message),
+      `expected a recognizable cancellation error, got: ${err?.name} ${err?.message}`
+    );
+    console.log("✓ Target-size AbortSignal cancellation intercepted:", err.name, "-", String(err.message).split("\n")[0]);
+  } finally {
+    clearTimeout(targetCancelFallback);
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!fs.existsSync("./test_target_cancelled_target.mp4"), "cancel must not leave outputPath");
+  assert.ok(
+    !fs.readdirSync(".").some((f) => /^\.test_target_cancelled_target.*ffmpeg-mcp/.test(f)),
+    "cancel must remove the staged file"
+  );
+  assert.deepEqual(
+    fs.readdirSync(os.tmpdir()).filter(
+      (f) => f.startsWith("ffmpeg-mcp-") && !tmpPasslogsBeforeCancel.has(f)
+    ),
+    [],
+    "cancel must remove passlog files"
+  );
+  console.log("✓ Target-size cancellation leaves no output/staged/passlog residue");
 
   console.log("\n=== Testing 8: concat_media ===");
   const concat = await concatMedia({

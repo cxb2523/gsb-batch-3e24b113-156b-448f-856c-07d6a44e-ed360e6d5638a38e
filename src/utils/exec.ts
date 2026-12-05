@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { OperationCancelledError } from "./errors.js";
 
 export interface ExecResult {
   stdout: string;
@@ -38,7 +39,7 @@ export async function runCommand(
   options?: CommandOptions
 ): Promise<ExecResult> {
   if (options?.signal?.aborted) {
-    throw new Error(`Command cancelled before launch: ${command}`);
+    throw new OperationCancelledError(`Command cancelled before launch: ${command}`);
   }
 
   return new Promise((resolve, reject) => {
@@ -147,7 +148,7 @@ export async function runCommand(
       }
 
       if (isCancelled || options?.signal?.aborted) {
-        reject(new Error(`FFmpeg operation was cancelled by client.`));
+        reject(new OperationCancelledError("FFmpeg operation was cancelled by client."));
         return;
       }
 
