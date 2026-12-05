@@ -1,0 +1,1009 @@
+.sweet-player {
+  --sp-accent: #ff4d6d;
+  --sp-bg: #000;
+  --sp-text: #fff;
+  --sp-bar-height: 4px;
+  --sp-bar-hover-height: 6px;
+  --sp-control-size: 36px;
+  --sp-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: var(--sp-bg);
+  color: var(--sp-text);
+  font-family: var(--sp-font);
+  font-size: 13px;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 网页全屏：撑满浏览器视口，不依赖 Fullscreen API，iframe 嵌入无权限也能用 */
+.sweet-player.sp-web-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  /* 尽量高但留出编辑器覆盖层空间；MAX_SAFE (2147483647) 会阻挡浏览器插件层 */
+  z-index: 2147483000 !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+}
+body.sp-web-fullscreen-lock {
+  overflow: hidden !important;
+}
+
+.sweet-player *,
+.sweet-player *::before,
+.sweet-player *::after {
+  box-sizing: border-box;
+}
+
+.sp-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* 强制画面比例：video 居中、按比例限制尺寸并拉伸填充 */
+.sweet-player[data-ratio]:not([data-ratio='original']) .sp-video {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: var(--sp-forced-ratio);
+  object-fit: fill;
+}
+
+/* ---------- 顶部标题区 ---------- */
+.sp-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: 12px 16px 28px;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.6), transparent);
+  transition: opacity 0.25s ease;
+  pointer-events: none;
+}
+
+.sp-title {
+  display: inline-block;
+  max-width: 70%;
+  font-size: 15px;
+  font-weight: 500;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  cursor: default;
+}
+
+/* ---------- 统计信息蒙层 ---------- */
+.sp-stats {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 30;
+  min-width: 300px;
+  max-width: calc(100% - 24px);
+  padding: 10px 14px;
+  background: rgba(0, 0, 0, 0.75);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.7;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  pointer-events: auto;
+}
+
+.sp-stats-header {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+  margin: -4px -6px 4px 0;
+}
+
+.sp-stats-copy {
+  color: var(--sp-text);
+  cursor: pointer;
+  opacity: 0.7;
+  font-size: 12px;
+  line-height: 22px;
+  padding: 0 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
+.sp-stats-copy:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.sp-stats-close {
+  width: 22px;
+  height: 22px;
+  color: var(--sp-text);
+  cursor: pointer;
+  opacity: 0.7;
+  font-size: 16px;
+  line-height: 22px;
+  flex-shrink: 0;
+  text-align: center;
+}
+
+.sp-stats-close:hover {
+  opacity: 1;
+}
+
+.sp-stats-row {
+  display: flex;
+  gap: 12px;
+}
+
+.sp-stats-row dt {
+  flex: 0 0 110px;
+  opacity: 0.65;
+  margin: 0;
+}
+
+.sp-stats-row dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+/* ---------- 快捷键面板 ---------- */
+.sp-shortcuts {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 30;
+  min-width: 280px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  padding: 14px 20px 14px;
+  background: rgba(0, 0, 0, 0.8);
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 2.1;
+  pointer-events: auto;
+}
+
+.sp-shortcuts-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.sp-shortcuts-body {
+  margin: 0;
+}
+
+.sp-shortcuts-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.sp-shortcuts-row dt {
+  flex: 0 0 100px;
+  margin: 0;
+}
+
+.sp-shortcuts-row dd {
+  margin: 0;
+  opacity: 0.85;
+}
+
+.sp-kbd {
+  display: inline-block;
+  padding: 0 7px;
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 4px;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.sp-shortcuts-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 22px;
+  height: 22px;
+  color: var(--sp-text);
+  cursor: pointer;
+  opacity: 0.7;
+  font-size: 16px;
+  line-height: 22px;
+  text-align: center;
+}
+
+.sp-shortcuts-close:hover {
+  opacity: 1;
+}
+
+/* ---------- 右键菜单 ---------- */
+.sp-context-menu {
+  position: absolute;
+  z-index: 40;
+  min-width: 150px;
+  padding: 4px 0;
+  background: rgba(28, 28, 28, 0.95);
+  border-radius: 6px;
+  display: none;
+}
+
+.sp-context-menu.sp-visible {
+  display: block;
+}
+
+.sp-context-item {
+  padding: 8px 16px;
+  color: var(--sp-text);
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.sp-context-item svg {
+  display: inline-block;
+}
+
+.sp-context-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* ---------- 中央 OSD 反馈 ---------- */
+.sp-osd {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 20;
+  padding: 10px 18px;
+  background: rgba(0, 0, 0, 0.65);
+  border-radius: 6px;
+  font-size: 16px;
+  font-weight: 500;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.sp-osd.sp-visible {
+  opacity: 1;
+}
+
+/* ---------- 播放/暂停中心闪现（类似 YouTube） ---------- */
+.sp-tap-flash {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.8);
+  z-index: 18;
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sp-tap-flash-icon {
+  width: 34px;
+  height: 34px;
+  color: #fff;
+}
+
+.sp-tap-flash-icon svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.sp-tap-flash-run {
+  animation: sp-tap-flash 0.5s ease-out;
+}
+
+@keyframes sp-tap-flash {
+  0% {
+    opacity: 0.9;
+    transform: translate(-50%, -50%) scale(0.8);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-tap-flash-run {
+    animation: sp-tap-flash-fade 0.5s ease-out;
+  }
+  @keyframes sp-tap-flash-fade {
+    0% {
+      opacity: 0.9;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+}
+
+/* ---------- 底部控制区 ---------- */
+.sp-bottom {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 24px 12px 6px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.7), transparent);
+  transition: opacity 0.25s ease;
+  z-index: 10;
+}
+
+.sweet-player.sp-controls-hidden .sp-bottom,
+.sweet-player.sp-controls-hidden .sp-top {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sweet-player.sp-controls-hidden {
+  cursor: none;
+}
+
+/* ---------- 进度条 ---------- */
+.sp-progress {
+  position: relative;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  margin-bottom: 4px;
+}
+
+.sp-progress-track {
+  position: relative;
+  width: 100%;
+  height: var(--sp-bar-height);
+  background: rgba(255, 255, 255, 0.25);
+  border-radius: 2px;
+  overflow: visible;
+  transition: height 0.1s ease;
+}
+
+.sp-progress:hover .sp-progress-track {
+  height: var(--sp-bar-hover-height);
+}
+
+.sp-progress-buffered,
+.sp-progress-played {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  border-radius: 2px;
+}
+
+.sp-progress-buffered {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.sp-progress-played {
+  background: var(--sp-accent);
+}
+
+.sp-progress-thumb {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--sp-accent);
+  transform: translate(-50%, -50%) scale(0);
+  transition: transform 0.1s ease;
+  pointer-events: none;
+}
+
+.sp-progress:hover .sp-progress-thumb,
+.sp-progress.sp-dragging .sp-progress-thumb {
+  transform: translate(-50%, -50%) scale(1);
+}
+
+/* 悬停位置指示针（游标卡尺样式）：上下两个三角尖对尖夹住进度条，指向当前指针所在的精确位置 */
+.sp-progress-caliper {
+  position: absolute;
+  bottom: 0;
+  width: 0;
+  height: 0;
+  transform: translateX(-50%);
+  display: none;
+  pointer-events: none;
+}
+
+.sp-progress:hover .sp-progress-caliper {
+  display: block;
+}
+
+.sp-progress-caliper::before,
+.sp-progress-caliper::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  transform: translateX(-50%);
+}
+
+.sp-progress-caliper::before {
+  bottom: 10px;
+  border-top: 6px solid var(--sp-accent);
+}
+
+.sp-progress-caliper::after {
+  bottom: -2px;
+  border-bottom: 6px solid var(--sp-accent);
+}
+
+/* 时间胶囊：固定在游标卡尺上方，位置不随预览图变化 */
+.sp-progress-tooltip {
+  position: absolute;
+  bottom: 24px;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  background: rgba(0, 0, 0, 0.8);
+  border-radius: 3px;
+  font-size: 12px;
+  display: none;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.sp-progress:hover .sp-progress-tooltip {
+  display: block;
+}
+
+/* ---------- 进度条缩略图预览 ---------- */
+.sp-thumb-preview {
+  position: absolute;
+  /* 有预览图时上移，给时间胶囊留出空间 */
+  bottom: 58px;
+  display: none;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  background: #000;
+  pointer-events: none;
+}
+
+.sp-thumb-preview-img {
+  background-repeat: no-repeat;
+  display: block;
+}
+
+/* ---------- 热度曲线（Most replayed） ---------- */
+/* 开关开启时也不常驻，仅 hover 进度条时淡入并上移一点 */
+.sp-heatmap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(50% + var(--sp-bar-height) / 2);
+  height: 38px;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.sp-progress:hover .sp-heatmap {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-heatmap {
+    transition: opacity 0.18s ease;
+    transform: none;
+  }
+}
+
+.sp-heatmap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* 顶边描边线：非缩放，保证粗细均匀 */
+.sp-heatmap-line {
+  fill: none;
+  stroke-width: 1.5px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.sp-heatmap-line-base {
+  stroke: rgba(255, 255, 255, 0.55);
+}
+
+.sp-heatmap-line-played {
+  stroke: rgba(255, 255, 255, 0.95);
+}
+
+/* 渐变填充：顶部半透明白 → 底部透明；已播放层更亮 */
+.sp-heatmap-stop-base {
+  stop-color: #fff;
+  stop-opacity: 0.2;
+}
+
+.sp-heatmap-stop-played {
+  stop-color: #fff;
+  stop-opacity: 0.42;
+}
+
+.sp-heatmap-stop-bottom {
+  stop-color: #fff;
+  stop-opacity: 0;
+}
+
+.sp-heatmap-hidden {
+  display: none;
+}
+
+/* ---------- 控制按钮行 ---------- */
+.sp-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sp-controls-spacer {
+  flex: 1;
+}
+
+.sp-btn {
+  width: var(--sp-control-size);
+  height: var(--sp-control-size);
+  color: var(--sp-text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  opacity: 0.9;
+  transition: opacity 0.1s ease, background 0.1s ease;
+  outline: none;
+}
+
+.sp-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.sp-btn svg {
+  width: 22px;
+  height: 22px;
+}
+
+.sp-btn.sp-disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.sp-time {
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0.95;
+}
+
+/* ---------- 弹出菜单 ---------- */
+.sp-menu {
+  position: relative;
+}
+
+.sp-menu-btn {
+  min-width: var(--sp-control-size);
+  width: auto;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.sp-menu-panel {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 80px;
+  max-height: 220px;
+  overflow-y: auto;
+  background: rgba(28, 28, 28, 0.95);
+  border-radius: 6px;
+  padding: 4px 0;
+  display: none;
+  z-index: 25;
+}
+
+.sp-menu.sp-open .sp-menu-panel {
+  display: block;
+}
+
+.sp-menu-item {
+  padding: 7px 16px;
+  color: var(--sp-text);
+  text-align: center;
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.sp-menu-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.sp-menu-item.sp-active {
+  color: var(--sp-accent);
+  font-weight: 600;
+}
+
+.sp-menu-empty {
+  padding: 7px 16px;
+  opacity: 0.5;
+  white-space: nowrap;
+}
+
+/* ---------- 状态蒙层：loading / 错误 / 结束 ---------- */
+.sp-state {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.sp-spinner {
+  opacity: 0;
+  transition: opacity 0.2s ease 0.3s; /* 延迟出现，避免短暂 seek 闪烁 */
+}
+
+.sp-state.sp-loading .sp-spinner {
+  opacity: 1;
+}
+
+.sp-spinner-ring {
+  width: 44px;
+  height: 44px;
+  border: 4px solid rgba(255, 255, 255, 0.25);
+  border-top-color: var(--sp-accent);
+  border-radius: 50%;
+  animation: sp-spin 0.8s linear infinite;
+}
+
+@keyframes sp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sp-state-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: auto;
+}
+
+.sp-state-message {
+  font-size: 15px;
+  opacity: 0.95;
+}
+
+.sp-state-actions {
+  display: flex;
+  gap: 12px;
+}
+
+.sp-state-btn {
+  padding: 8px 22px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-radius: 18px;
+  background: transparent;
+  color: var(--sp-text);
+  font-size: 14px;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.sp-state-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.sp-state-btn-primary {
+  background: var(--sp-accent);
+  border-color: var(--sp-accent);
+}
+
+.sp-state-btn-primary:hover {
+  background: var(--sp-accent);
+  filter: brightness(1.1);
+}
+
+.sp-state-countdown {
+  font-size: 13px;
+  opacity: 0.85;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sp-state-cancel {
+  color: var(--sp-accent);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 6px;
+}
+
+/* ---------- 设置面板 ---------- */
+.sp-settings-panel {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  /* 面板中心对齐设置按钮（面板 180px 比按钮宽，向两侧对称展开） */
+  left: 50%;
+  transform: translateX(-50%);
+  width: 180px;
+  background: rgba(28, 28, 28, 0.95);
+  border-radius: 6px;
+  padding: 4px 0;
+  display: none;
+  z-index: 25;
+}
+
+.sp-settings.sp-open .sp-settings-panel {
+  display: block;
+}
+
+.sp-settings-row {
+  display: flex;
+  align-items: center;
+  padding: 7px 12px;
+  color: var(--sp-text);
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+  gap: 4px;
+}
+
+.sp-settings-row:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.sp-settings-label {
+  flex: 1;
+  text-align: left;
+}
+
+.sp-settings-value {
+  opacity: 0.6;
+  font-size: 12px;
+}
+
+.sp-settings-arrow {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.5;
+}
+
+.sp-settings-arrow svg {
+  width: 16px;
+  height: 16px;
+}
+
+.sp-settings-back {
+  display: flex;
+  align-items: center;
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--sp-text);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  gap: 2px;
+  margin-bottom: 2px;
+}
+
+.sp-settings-back:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.sp-settings-back-arrow {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.7;
+}
+
+.sp-settings-back-arrow svg {
+  width: 18px;
+  height: 18px;
+}
+
+.sp-settings-sub .sp-menu-item {
+  text-align: left;
+  padding: 7px 16px;
+}
+
+/* ---------- 行内开关 ---------- */
+/* 整行不可点，只有开关控件本身响应（滑块行同理） */
+.sp-settings-toggle-row,
+.sp-settings-slider-row {
+  cursor: default;
+}
+
+.sp-toggle {
+  cursor: pointer;
+  position: relative;
+  width: 30px;
+  height: 17px;
+  background: rgba(255, 255, 255, 0.25);
+  border-radius: 9px;
+  flex-shrink: 0;
+  transition: background 0.15s ease;
+  outline: none;
+}
+
+.sp-toggle:focus-visible {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.4);
+}
+
+.sp-toggle.sp-on {
+  background: var(--sp-accent);
+}
+
+.sp-toggle-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  background: #fff;
+  border-radius: 50%;
+  transition: transform 0.15s ease;
+}
+
+.sp-toggle.sp-on .sp-toggle-thumb {
+  transform: translateX(13px);
+}
+
+/* ---------- 设置面板：滑块行（range slider） ---------- */
+.sp-settings-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sp-settings-slider-row .sp-settings-label {
+  flex-shrink: 0;
+}
+
+.sp-slider-input {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.2);
+  outline: none;
+  cursor: pointer;
+  min-width: 80px;
+}
+
+.sp-slider-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  border: none;
+  cursor: grab;
+  transition: transform 0.1s ease;
+}
+
+.sp-slider-input::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+}
+
+.sp-slider-input::-webkit-slider-thumb:active {
+  cursor: grabbing;
+  transform: scale(1.15);
+}
+
+.sp-slider-input::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  border: none;
+  cursor: grab;
+}
+
+.sp-slider-input::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.sp-slider-input:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.3);
+}
+
+/* ---------- 音量 ---------- */
+.sp-volume {
+  display: flex;
+  align-items: center;
+}
+
+.sp-volume-slider {
+  width: 0;
+  overflow: hidden;
+  transition: width 0.15s ease;
+  display: flex;
+  align-items: center;
+}
+
+.sp-volume:hover .sp-volume-slider,
+.sp-volume.sp-dragging .sp-volume-slider {
+  width: 64px;
+}
+
+.sp-volume-track {
+  position: relative;
+  width: 56px;
+  height: var(--sp-bar-height);
+  margin: 0 4px;
+  background: rgba(255, 255, 255, 0.25);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.sp-volume-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  background: var(--sp-text);
+  border-radius: 2px;
+}
+
+.sp-volume-thumb {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--sp-text);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
