@@ -452,6 +452,11 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
         currentAudio.pause();
         cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
         cleanupWebAudioForAudio(currentAudio, channelNumber);
+
+        // The ending item's volume transition must not outlive it: cancel its
+        // timer and state before the element leaves the queue.
+        cancelVolumeTransition(channelNumber);
+
         channel.queue.shift();
         channel.isPaused = false; // Reset pause state
 
@@ -513,6 +518,11 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
 
     currentAudio.pause();
     cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
+
+    // Cancel any in-flight volume transition tied to the item being stopped so
+    // its timers can never modify the next item queued on this channel.
+    cancelVolumeTransition(channelNumber);
+
     channel.queue.shift();
     channel.isPaused = false; // Reset pause state
 
@@ -556,9 +566,6 @@ export const stopAllAudioInChannel = async (channelNumber: number = 0): Promise<
           audioChannels
         );
 
-        // Restore volume levels when stopping
-        await restoreVolumeLevels(channelNumber);
-
         currentAudio.pause();
         cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
       }
@@ -566,8 +573,20 @@ export const stopAllAudioInChannel = async (channelNumber: number = 0): Promise<
       channel.queue.forEach((audio) =>
         cleanupProgressTracking(audio, channelNumber, audioChannels)
       );
+
+      // Cancel the transition owned by the item being cleared before the queue is
+      // emptied, so no stale timer can touch the removed audio elements.
+      cancelVolumeTransition(channelNumber);
+
+      // Clear the queue BEFORE restoring volumes: restoreVolumeLevels only acts
+      // once the priority channel's queue is empty, and other channels still hold
+      // their playback items at this point so they can be restored.
       channel.queue = [];
       channel.isPaused = false; // Reset pause state
+
+      // Restore ducked volume levels on the other channels now that this channel
+      // (when it is the priority channel) has been fully emptied.
+      await restoreVolumeLevels(channelNumber);
 
       emitQueueChange(channelNumber, audioChannels);
     }
@@ -631,10 +650,14 @@ export const destroyChannel = async (channelNumber: number = 0): Promise<void> =
     });
   }
 
-  // Stop all audio in the channel (this handles additional cleanup)
+  // Stop all audio in the channel (this handles additional cleanup, including
+  // cancelling the transition tied to the current playback item)
   await stopAllAudioInChannel(channelNumber);
 
-  // Cancel any active volume transitions
+  // Defensively cancel again and clear any transition state. stopAllAudioInChannel
+  // already does this, but a transition could theoretically be registered between
+  // the await above and the channel deletion. cancelVolumeTransition is idempotent
+  // and never throws for a channel without an active transition.
   cancelVolumeTransition(channelNumber);
 
   // Clear all callback sets completely
