@@ -1,0 +1,7 @@
+runtime: "typescript"
+entrypoint: "dist/index.js"
+startCommand:
+  type: "stdio"
+  command: "node"
+  args:
+    - "dist/index.js"

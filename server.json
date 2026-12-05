@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Ashutos1997/ffmpeg-mcp-server",
+  "title": "FFmpeg MCP Server",
+  "description": "FFmpeg & FFprobe media processing toolkit for video, audio, and social formats",
+  "version": "0.7.3",
+  "repository": {
+    "url": "https://github.com/Ashutos1997/ffmpeg-mcp-server",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@ash_j1997/ffmpeg-mcp-server",
+      "version": "0.7.3",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
