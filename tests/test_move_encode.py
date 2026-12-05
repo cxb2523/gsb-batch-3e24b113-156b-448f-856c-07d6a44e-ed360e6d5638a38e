@@ -147,7 +147,10 @@ def test_manifest_and_same_host_symlink_follow_the_encode(tree, submitted, monke
     assert 'Movie - 720p.mp4' not in manifest
     assert manifest['Movie (2024) - 720p.mp4'] == '/media-720/Peliculas/Movie (2024) - 720p.mp4'
     assert not os.path.lexists(src / 'Movie - 720p.mp4')
-    assert os.readlink(src / 'Movie (2024) - 720p.mp4') == str(dst / 'Movie (2024) - 720p.mp4')
+    new_link = src / 'Movie (2024) - 720p.mp4'
+    # Normalise the Windows extended-length (\\?\) prefix os.readlink returns.
+    link_target = monitor._normalise_symlink_target(os.readlink(new_link))
+    assert link_target == os.path.normpath(str(dst / 'Movie (2024) - 720p.mp4'))
     assert submitted == []
 
 

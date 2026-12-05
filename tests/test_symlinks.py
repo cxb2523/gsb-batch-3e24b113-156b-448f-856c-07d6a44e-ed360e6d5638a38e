@@ -58,7 +58,8 @@ class TestCreateVersionSymlink(SymlinkTestBase):
         result = monitor.create_version_symlink(source, dest)
 
         self.assertIsNotNone(result)
-        target = os.readlink(result)
+        # Normalise the Windows extended-length (\\?\) prefix os.readlink adds.
+        target = monitor._normalise_symlink_target(os.readlink(result))
         self.assertTrue(target.startswith(self.dest_dir))
 
     def test_replaces_existing_symlink_and_updates_target(self):
@@ -213,7 +214,7 @@ class TestCleanupOrphanedSymlinks(SymlinkTestBase):
             symlink = monitor.create_version_symlink(source, dest)
 
             # Symlink target should use the remote prefix, not dest_dir
-            target = os.readlink(symlink)
+            target = monitor._normalise_symlink_target(os.readlink(symlink))
             self.assertTrue(target.startswith(remote_prefix))
 
             # Cleanup should resolve target -> DEST_FOLDER and find the file

@@ -1,3 +1,4 @@
+import errno
 import time
 import os
 import sys
@@ -132,6 +133,16 @@ def is_output_filename(filename):
 
 # ── Manifest-based symlink helpers ──────────────────────────────────────────
 
+# The manifest is the single source of truth for the cross-host Jellyfin host
+# (scripts/symlink-from-manifest.sh).  Its keys are relative paths inside
+# DEST_FOLDER and its values are paths as seen inside the Jellyfin container;
+# both are always POSIX-style ('/'), even when the encoder itself runs on
+# Windows, because the manifest consumer is always a Linux host.  Startup
+# rebuild and every runtime update go through the same normalisation and the
+# same locked atomic transaction below.
+_manifest_thread_lock = threading.RLock()
+
+
 def _get_manifest_path():
     """Path to the symlink manifest in DEST_FOLDER."""
     return os.path.join(DEST_FOLDER, '.symlink-manifest.json')
@@ -142,68 +153,252 @@ def _get_manifest_lock_path():
     return os.path.join(DEST_FOLDER, '.symlink-manifest.lock')
 
 
-def _locked_manifest_update(update_fn):
-    """Execute update_fn(manifest) -> manifest under an exclusive file lock.
+def manifest_rel_key(path):
+    """Canonical manifest key for a path relative to DEST_FOLDER.
 
-    Prevents concurrent read-modify-write races between the main process
-    and encode/delete callbacks. Works on both Linux (fcntl) and Windows (msvcrt).
+    Accepts an OS-native relative path (``Show\\S01\\ep.mkv`` on Windows), a
+    POSIX relative path (``Show/S01/ep.mkv``) or an absolute path inside
+    DEST_FOLDER, and returns one NFC-normalised, ``/``-separated relative
+    key.  The startup walk and the incremental add/remove/move paths all call
+    this, so a separator variant written by one path can never survive as a
+    duplicate or dangling entry after another path updates the manifest.
     """
-    lock_path = _get_manifest_lock_path()
-    manifest_path = _get_manifest_path()
-    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-    with open(lock_path, 'w') as lock_fd:
-        if platform.system() != 'Windows':
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        else:
-            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
+    text = os.fspath(path)
+    if os.path.isabs(text):
         try:
-            with open(manifest_path, 'r') as f:
-                data = json.load(f)
-                manifest = data.get('symlinks', {})
-        except (IOError, json.JSONDecodeError, OSError):
-            manifest = {}
-        updated = update_fn(manifest)
-        if updated is not None:
-            tmp = manifest_path + '.tmp'
-            data = {'version': 1, 'symlinks': updated}
-            with open(tmp, 'w') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            os.replace(tmp, manifest_path)
-        if platform.system() == 'Windows':
+            text = os.path.relpath(text, DEST_FOLDER)
+        except (ValueError, OSError):
+            # A path on another drive/root has no relative spelling; fall back
+            # to the basename instead of publishing an absolute key the
+            # Jellyfin-side reader rejects.
+            text = os.path.basename(text)
+    text = unicodedata.normalize('NFC', text).replace(os.sep, '/')
+    parts = [part for part in text.split('/') if part not in ('', '.')]
+    return '/'.join(parts)
+
+
+def manifest_target_for_key(key):
+    """Build the POSIX target path (inside the Jellyfin container) for a key."""
+    prefix = SYMLINK_MANIFEST_TARGET.rstrip('/\\')
+    return f'{prefix}/{key}' if prefix else key
+
+
+def manifest_fs_path(key):
+    """Map a POSIX manifest key back to an OS path inside DEST_FOLDER."""
+    return os.path.join(DEST_FOLDER, key.replace('/', os.sep))
+
+
+def _acquire_manifest_file_lock(lock_fd):
+    """Take the cross-process manifest lock (flock on POSIX, byte lock on Windows)."""
+    if platform.system() != 'Windows':
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+    else:
+        lock_fd.seek(0)
+        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
+
+
+def _release_manifest_file_lock(lock_fd):
+    try:
+        if platform.system() != 'Windows':
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        else:
+            lock_fd.seek(0)
             msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+def _load_manifest_data(path):
+    """Load and normalise the manifest.
+
+    Returns ``(symlinks, error)``.  A missing file is an empty manifest with
+    no error; an unreadable/corrupt/shape-wrong file returns ``{}`` plus an
+    error description so the caller can log a warning and recover.
+    """
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}, None
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        return {}, f'{type(exc).__name__}: {exc}'
+    if not isinstance(data, dict):
+        return {}, f'manifest root is {type(data).__name__} instead of an object'
+    symlinks = data.get('symlinks', {})
+    if not isinstance(symlinks, dict):
+        return {}, f'"symlinks" is {type(symlinks).__name__} instead of an object'
+    return {manifest_rel_key(key): value for key, value in symlinks.items()}, None
+
+
+def _is_transient_replace_error(exc):
+    """True for short-lived sharing/lock errors an atomic replace may hit.
+
+    On Windows a concurrent reader (the Jellyfin host reading the manifest over
+    CIFS, a local reader thread or an antivirus scan) can make MoveFileEx fail
+    with ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32) or
+    ERROR_LOCK_VIOLATION (33).  POSIX surfaces the same class as EACCES/EBUSY.
+    Permanent failures (a directory at the destination, bad paths, ...) are
+    not retried.
+    """
+    winerror = getattr(exc, 'winerror', None)
+    if winerror in (5, 32, 33):
+        return True
+    return getattr(exc, 'errno', None) in (errno.EACCES, errno.EBUSY, errno.EAGAIN)
+
+
+def _replace_manifest_with_retry(src, dst, attempts=6, delay=0.02):
+    """os.replace with bounded backoff for transient Windows sharing failures."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if attempt == attempts - 1 or not _is_transient_replace_error(exc):
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
+def _atomic_write_manifest(path, symlinks):
+    """Publish a manifest atomically: same-dir temp file, fsync, os.replace.
+
+    A failure removes the temp file and leaves the previous manifest byte for
+    byte intact, so a write interrupted mid-JSON can never leave a half-written
+    ``.symlink-manifest.json`` for the Jellyfin host to read.  Transient
+    sharing violations on the replace are retried briefly.
+    """
+    payload = {'version': 1, 'symlinks': symlinks}
+    tmp_path = f'{path}.tmp-{os.getpid()}-{threading.get_ident()}'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                # fsync is a durability nicety; the atomic replace is the
+                # correctness guarantee and works without it on some filesystems.
+                pass
+        _replace_manifest_with_retry(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _locked_manifest_update(update_fn):
+    """Run ``update_fn(manifest) -> manifest`` under the manifest lock and publish.
+
+    The read-modify-write is serialised at two levels: a process-wide
+    reentrant lock for threads (the watchdog move/delete handler and the
+    periodic cleanup run on different threads in this process) and an OS
+    file lock for the process-pool workers that run encode callbacks and for
+    any other process touching the manifest.  The publish itself is
+    temp-file + ``os.replace`` atomic.
+
+    Every manifest problem -- an unwritable directory, a lock failure, a
+    corrupt JSON file or a write error -- is logged as a warning and swallowed
+    here.  Manifest bookkeeping must never propagate into an encode callback
+    or a move/delete event and stop the encoder.  Returns True when the
+    transaction ran; ``update_fn`` returning None means "no change, skip the
+    write".
+    """
+    path = _get_manifest_path()
+    lock_path = _get_manifest_lock_path()
+    with _manifest_thread_lock:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError as exc:
+            logging.warning(
+                f'Manifest directory {os.path.dirname(path)} is not usable '
+                f'({exc}); skipping this manifest update; encoding continues')
+            return False
+
+        lock_fd = None
+        try:
+            try:
+                # a+b never truncates an existing lock file and gives us a fd
+                # whose position we control for the Windows byte-range lock.
+                lock_fd = open(lock_path, 'a+b')
+            except OSError as exc:
+                logging.warning(
+                    f'Cannot open manifest lock {lock_path} ({exc}); '
+                    f'falling back to the in-process lock only')
+            if lock_fd is not None:
+                try:
+                    _acquire_manifest_file_lock(lock_fd)
+                except OSError as exc:
+                    logging.warning(
+                        f'Could not acquire the manifest file lock ({exc}); '
+                        f'proceeding with the in-process lock only')
+            try:
+                manifest, load_error = _load_manifest_data(path)
+                if load_error:
+                    logging.warning(
+                        f'Symlink manifest {path} is missing or corrupt '
+                        f'({load_error}); continuing from an empty in-memory '
+                        f'manifest and repairing it on the next write')
+                updated = update_fn(manifest)
+                if updated is None:
+                    return True
+                normalized = {
+                    manifest_rel_key(key): value for key, value in updated.items()
+                }
+                _atomic_write_manifest(path, normalized)
+                return True
+            except Exception as exc:  # noqa: BLE001 - manifest failures must not stop encoding
+                logging.warning(
+                    f'Manifest update failed ({type(exc).__name__}: {exc}); '
+                    f'the manifest may be stale, but encoding and file '
+                    f'maintenance continue')
+                return False
+            finally:
+                if lock_fd is not None:
+                    _release_manifest_file_lock(lock_fd)
+        finally:
+            if lock_fd is not None:
+                try:
+                    lock_fd.close()
+                except OSError:
+                    pass
 
 
 def _read_manifest():
-    """Read current symlink manifest, returning the symlinks dict."""
-    try:
-        with open(_get_manifest_path(), 'r') as f:
-            data = json.load(f)
-            return data.get('symlinks', {})
-    except (IOError, json.JSONDecodeError, OSError):
-        return {}
+    """Read the current manifest's symlinks dict with normalised keys.
+
+    Returns ``{}`` when the file is absent or unreadable; the corrupt case is
+    logged as a warning by the shared loader.
+    """
+    manifest, error = _load_manifest_data(_get_manifest_path())
+    if error:
+        logging.warning(f'Cannot read symlink manifest {_get_manifest_path()}: {error}')
+    return manifest
 
 
 def _write_manifest(symlinks):
-    """Atomically write the symlink manifest (used only by full_sync)."""
-    path = _get_manifest_path()
-    tmp = path + '.tmp'
-    data = {'version': 1, 'symlinks': symlinks}
-    with open(tmp, 'w') as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    """Atomically replace the whole manifest (used by the startup full rebuild).
+
+    Routes through the same locked transaction and path normalisation as the
+    incremental add/remove/move updates, so startup rebuild and runtime
+    updates can never disagree about key spelling or overwrite each other.
+    """
+    normalized = {manifest_rel_key(key): value for key, value in symlinks.items()}
+    return _locked_manifest_update(lambda _manifest: normalized)
 
 
 def _manifest_add(encoded_rel_path):
     """Add an encoded file to the symlink manifest."""
     if not SYMLINK_MANIFEST_TARGET:
         return
-    target = os.path.join(SYMLINK_MANIFEST_TARGET, encoded_rel_path)
+    key = manifest_rel_key(encoded_rel_path)
+    target = manifest_target_for_key(key)
 
     def _update(manifest):
-        if manifest.get(encoded_rel_path) == target:
+        if manifest.get(key) == target:
             return None  # No change needed
-        manifest[encoded_rel_path] = target
-        logging.info(f'Manifest: added {encoded_rel_path}')
+        manifest[key] = target
+        logging.info(f'Manifest: added {key}')
         return manifest
 
     _locked_manifest_update(_update)
@@ -213,11 +408,12 @@ def _manifest_remove(encoded_rel_path):
     """Remove an encoded file from the symlink manifest."""
     if not SYMLINK_MANIFEST_TARGET:
         return
+    key = manifest_rel_key(encoded_rel_path)
 
     def _update(manifest):
-        if encoded_rel_path in manifest:
-            del manifest[encoded_rel_path]
-            logging.info(f'Manifest: removed {encoded_rel_path}')
+        if key in manifest:
+            del manifest[key]
+            logging.info(f'Manifest: removed {key}')
             return manifest
         return None
 
@@ -229,16 +425,20 @@ def _manifest_move(old_rel_path, new_rel_path):
 
     Two separate updates would publish a manifest with neither entry in between,
     and the cross-host reader that builds symlinks from it would drop the old link
-    without yet having the new one.
+    without yet having the new one.  The old key is popped and the new key added
+    inside the same locked read-modify-write transaction.
     """
     if not SYMLINK_MANIFEST_TARGET:
         return
-    target = os.path.join(SYMLINK_MANIFEST_TARGET, new_rel_path)
+    old_key = manifest_rel_key(old_rel_path)
+    new_key = manifest_rel_key(new_rel_path)
+    target = manifest_target_for_key(new_key)
 
     def _update(manifest):
-        manifest.pop(old_rel_path, None)
-        manifest[new_rel_path] = target
-        logging.info(f'Manifest: moved {old_rel_path} -> {new_rel_path}')
+        if old_key != new_key:
+            manifest.pop(old_key, None)
+        manifest[new_key] = target
+        logging.info(f'Manifest: moved {old_key} -> {new_key}')
         return manifest
 
     _locked_manifest_update(_update)
@@ -251,8 +451,8 @@ def _manifest_reconcile():
 
     def _update(manifest):
         to_remove = [
-            rel_path for rel_path in manifest
-            if not os.path.exists(os.path.join(DEST_FOLDER, rel_path))
+            key for key in manifest
+            if not os.path.exists(manifest_fs_path(key))
         ]
         if not to_remove:
             return None
@@ -265,19 +465,32 @@ def _manifest_reconcile():
 
 
 def _manifest_full_sync():
-    """Rebuild manifest from current DEST_FOLDER state (startup)."""
+    """Rebuild manifest from current DEST_FOLDER state (startup).
+
+    Uses the same manifest_rel_key/manifest_target_for_key normalisation and
+    the same locked atomic transaction as the runtime add/remove/move paths,
+    so the rebuilt manifest cannot contain separator-duplicated or stale keys
+    that incremental updates would later fail to match.  Any failure is logged
+    and swallowed: startup must still start the watcher and queue the library.
+    """
     if not SYMLINK_MANIFEST_TARGET:
         return
-    manifest = {}
-    for root, _, files in os.walk(DEST_FOLDER):
-        for file in files:
-            if file.endswith('.tmp') or not is_output_filename(file):
-                continue
-            full_path = os.path.join(root, file)
-            rel_path = os.path.relpath(full_path, DEST_FOLDER)
-            manifest[rel_path] = os.path.join(SYMLINK_MANIFEST_TARGET, rel_path)
-    _write_manifest(manifest)
-    logging.info(f'Manifest: full sync complete, {len(manifest)} entries')
+    try:
+        manifest = {}
+        for root, _, files in os.walk(DEST_FOLDER):
+            for file in files:
+                if file.endswith('.tmp') or not is_output_filename(file):
+                    continue
+                full_path = os.path.join(root, file)
+                key = manifest_rel_key(full_path)
+                manifest[key] = manifest_target_for_key(key)
+        _write_manifest(manifest)
+        logging.info(f'Manifest: full sync complete, {len(manifest)} entries')
+    except Exception as exc:  # noqa: BLE001 - startup must survive a manifest failure
+        logging.warning(
+            f'Manifest full rebuild failed ({type(exc).__name__}: {exc}); '
+            f'starting the encoder anyway; incremental updates will keep '
+            f'the manifest consistent')
 
 
 def get_version_output_name(source_name):
@@ -1414,12 +1627,18 @@ def delete_encoded_video(source_path):
     else:
         output_name = source_name
 
-    # The encode may sit in any container this tool has written.
+    # The encode may sit in any container this tool has written.  Clean every
+    # candidate (and its .tmp) even if one removal fails, so a locked or
+    # unwritable container cannot leave the other container's residue, the
+    # manifest entry or the source-side symlink behind.
     for encoded_file in output_candidate_paths(dest_dir, output_name):
         for f in [encoded_file, encoded_file + ".tmp"]:
             if os.path.exists(f):
-                os.remove(f)
-                logging.info(f'Deleted: {f}')
+                try:
+                    os.remove(f)
+                    logging.info(f'Deleted: {f}')
+                except OSError as e:
+                    logging.error(f'Failed to delete {f}: {e}')
         _manifest_remove(os.path.relpath(encoded_file, DEST_FOLDER))
 
     # Also delete the version symlink if applicable
@@ -1874,6 +2093,30 @@ def cleanup_destination():
     logging.info(f'Cleanup complete. Persisted source count: {source_count}')
 
 
+def _normalise_symlink_target(target):
+    """Make an os.readlink() target comparable to a normal mount prefix.
+
+    On Windows os.readlink() returns absolute symlink targets with the
+    extended-length prefix (``\\\\?\\D:\\...``, or ``\\\\?\\UNC\\server\\...``
+    for UNC paths).  os.path.relpath() then raises "path is on mount
+    '\\\\?\\D:'", which would make cleanup treat every such link as broken.
+    Strip the prefix so the target maps back through SYMLINK_TARGET_PREFIX on
+    every platform; POSIX targets are returned unchanged.
+    """
+    if platform.system() != 'Windows':
+        return target
+    extended_unc = '\\\\?\\UNC\\'
+    extended = '\\\\?\\'
+    nt_object = '\\??\\'
+    if target.startswith(extended_unc):
+        return '\\\\' + target[len(extended_unc):]
+    if target.startswith(extended):
+        return target[len(extended):]
+    if target.startswith(nt_object):
+        return target[len(nt_object):]
+    return target
+
+
 def cleanup_orphaned_symlinks():
     """
     Remove version symlinks in SOURCE_FOLDER that point to
@@ -1927,7 +2170,7 @@ def cleanup_orphaned_symlinks():
                 continue
             
             # Check if the symlink target exists
-            target = os.readlink(full_path)
+            target = _normalise_symlink_target(os.readlink(full_path))
             # The target is an absolute path on the source host, but we need to
             # check if the corresponding file exists in DEST_FOLDER
             try:

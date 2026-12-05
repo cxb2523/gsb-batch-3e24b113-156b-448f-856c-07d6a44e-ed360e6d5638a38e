@@ -457,6 +457,31 @@ def test_the_dispatcher_thread_never_runs_more_than_max_workers(src, priority_fi
 # ── the real entry point ─────────────────────────────────────────────────
 
 
+def _stop_spawned_process(proc, force=False):
+    """Terminate a monitor.py process this test itself spawned, tree included.
+
+    ``os.killpg`` is POSIX-only; on Windows ``taskkill /PID <pid> /T /F``
+    scopes the kill to the exact PID the test started and takes its
+    multiprocessing children with it.
+    """
+    if proc.poll() is not None:
+        return
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=30)
+
+
 def test_main_reads_the_priority_list_after_queuing_the_whole_library(tmp_path):
     src = tmp_path / 'src'
     dst = tmp_path / 'dst'
@@ -474,7 +499,7 @@ def test_main_reads_the_priority_list_after_queuing_the_whole_library(tmp_path):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     lines = []
     try:
-        killer = threading.Timer(60, lambda: os.killpg(proc.pid, signal.SIGKILL))
+        killer = threading.Timer(60, lambda: _stop_spawned_process(proc, force=True))
         killer.start()
         try:
             for line in proc.stdout:
@@ -484,8 +509,7 @@ def test_main_reads_the_priority_list_after_queuing_the_whole_library(tmp_path):
         finally:
             killer.cancel()
     finally:
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=30)
+        _stop_spawned_process(proc)
     output = ''.join(lines)
     assert f'PRIORITY_FILE={listing}' in output
     assert '1 entries, 2 of 3 pending files match; first: ' + os.path.join(

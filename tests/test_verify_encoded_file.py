@@ -1,6 +1,7 @@
 """verify_encoded_file reads the duration from ffprobe's stdout and nothing else."""
 import os
 import stat
+import subprocess
 import sys
 
 import pytest
@@ -10,6 +11,20 @@ import monitor  # noqa: E402
 
 
 def _fake_ffprobe(tmp_path, monkeypatch, stdout, stderr='', code=0):
+    if os.name == 'nt':
+        # The POSIX shell fake below is not executable by Windows
+        # CreateProcess.  Stub subprocess.run with the same CompletedProcess
+        # the on-PATH fake would produce, including check=True raising on a
+        # nonzero exit, so the stdout-parsing assertions run unchanged.
+        def _fake_run(cmd, **_kwargs):
+            if code != 0:
+                raise subprocess.CalledProcessError(code, cmd, output=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(
+                cmd, returncode=0, stdout=stdout, stderr=stderr)
+
+        monkeypatch.setattr(monitor.subprocess, 'run', _fake_run)
+        return
+
     script = tmp_path / 'ffprobe'
     script.write_text(
         '#!/bin/sh\n'

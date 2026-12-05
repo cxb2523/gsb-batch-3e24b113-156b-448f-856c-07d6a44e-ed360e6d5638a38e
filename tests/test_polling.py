@@ -53,6 +53,33 @@ def _wait_for(predicate, timeout=10.0):
     return predicate()
 
 
+def _stop_spawned_process(proc, force=False):
+    """Terminate a monitor.py process this test itself spawned.
+
+    ``os.killpg`` is POSIX-only; on Windows ``taskkill /PID <pid> /T`` ends
+    the whole tree rooted at that PID (the multiprocessing queue/Manager and
+    pool workers), scoped to the exact PID we started.
+    """
+    if proc.poll() is not None:
+        return
+    if os.name == 'nt':
+        # These are test-spawned console services we are done with; /F plus /T
+        # terminates the root and its multiprocessing children.
+        cmd = ['taskkill', '/PID', str(proc.pid), '/T', '/F']
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=30)
+
+
 # ── POLL_INTERVAL parsing ────────────────────────────────────────────────
 
 
@@ -136,7 +163,7 @@ def test_main_starts_monitoring_with_the_configured_interval(tmp_path):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     lines = []
     try:
-        killer = threading.Timer(60, lambda: os.killpg(proc.pid, signal.SIGKILL))
+        killer = threading.Timer(60, lambda: _stop_spawned_process(proc, force=True))
         killer.start()
         try:
             for line in proc.stdout:
@@ -146,8 +173,7 @@ def test_main_starts_monitoring_with_the_configured_interval(tmp_path):
         finally:
             killer.cancel()
     finally:
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=30)
+        _stop_spawned_process(proc)
     output = ''.join(lines)
     assert 'Monitoring started (polling every 7s).' in output
     assert 'POLL_INTERVAL=7s' in output
